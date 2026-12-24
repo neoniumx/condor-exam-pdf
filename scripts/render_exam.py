@@ -198,10 +198,11 @@ def _resolve_md_figure(rel: str, md_dir: Path, figs_dir: Path | None) -> Path | 
 
 
 def _render_md_body(lines: list[str], md_dir: Path, figs_dir: Path | None) -> str:
-    """Render Markdown paragraphs, $$ math blocks, images, and bullet lists to HTML."""
+    """Render Markdown paragraphs, pipe tables, $$ math blocks, images, and bullet lists to HTML."""
     out: list[str] = []
     para_buf: list[str] = []
     list_buf: list[str] = []
+    tbl_buf: list[str] = []
     math_buf: list[str] | None = None
 
     def flush_para() -> None:
@@ -216,6 +217,31 @@ def _render_md_body(lines: list[str], md_dir: Path, figs_dir: Path | None) -> st
             items = "".join(f"<li>{it}</li>" for it in list_buf)
             out.append(f'<ul class="ak-list">{items}</ul>')
             list_buf.clear()
+
+    def flush_table() -> None:
+        if not tbl_buf:
+            return
+        rows_raw = [[c.strip() for c in r.strip().strip("|").split("|")] for r in tbl_buf]
+        tbl_buf.clear()
+        if not rows_raw:
+            return
+        # Detect Markdown separator row like |---:|---|
+        sep_idx = None
+        if len(rows_raw) >= 2 and all(re.fullmatch(r":?-{2,}:?", c) for c in rows_raw[1] if c):
+            sep_idx = 1
+        headers = rows_raw[0] if sep_idx == 1 else []
+        body_rows = rows_raw[2:] if sep_idx == 1 else rows_raw
+        thead = (
+            "<thead><tr>" + "".join(f"<th>{md_inline(h)}</th>" for h in headers) + "</tr></thead>"
+            if headers
+            else ""
+        )
+        tbody = (
+            "<tbody>"
+            + "".join("<tr>" + "".join(f"<td>{md_inline(c)}</td>" for c in r) + "</tr>" for r in body_rows)
+            + "</tbody>"
+        )
+        out.append(f'<div class="table-block"><table class="q-table">{thead}{tbody}</table></div>')
 
     for raw in lines:
         s = raw.strip()
@@ -234,7 +260,16 @@ def _render_md_body(lines: list[str], md_dir: Path, figs_dir: Path | None) -> st
         if not s:
             flush_para()
             flush_list()
+            flush_table()
             continue
+
+        # Markdown pipe table row
+        if s.startswith("|") and s.endswith("|") and "|" in s[1:-1]:
+            flush_para()
+            flush_list()
+            tbl_buf.append(s)
+            continue
+        flush_table()
 
         # Single-line display math $$...$$
         if s.startswith("$$") and s.endswith("$$") and len(s) > 4:
@@ -284,6 +319,7 @@ def _render_md_body(lines: list[str], md_dir: Path, figs_dir: Path | None) -> st
 
     flush_para()
     flush_list()
+    flush_table()
     return "".join(out)
 
 
@@ -304,22 +340,52 @@ def parse_markdown_spec(md_path: Path, figs_dir: Path | None) -> dict:
     m_yr = re.search(r"(13\d\d|14\d\d)", doc_title.translate(EN_DIGITS))
     year = int(m_yr.group(1)) if m_yr else ((1375 + cohort) if stage == 1 else (1376 + cohort))
 
-    # Split into per-question chunks on `## پرسش ...` or `## سوال ...`
+    # Split into intro sections (before Question 1) and per-question chunks on `## ...`
+    intro_sections: list[tuple[str, list[str]]] = []
     chunks: list[tuple[str, list[str]]] = []
     cur_head: str | None = None
+    cur_is_q = False
     cur_lines: list[str] = []
     for ln in lines:
-        if re.match(r"^##\s+(?:پرسش|سوال|سؤال)\b", ln.strip()):
+        s = ln.strip()
+        if s.startswith("## "):
             if cur_head is not None:
-                chunks.append((cur_head, cur_lines))
-            cur_head = ln.strip()[2:].strip()
+                (chunks if cur_is_q else intro_sections).append((cur_head, cur_lines))
+            cur_head = s[3:].strip()
+            cur_is_q = bool(re.match(r"^(?:پرسش|سوال|سؤال)\b", cur_head))
             cur_lines = []
         elif cur_head is not None:
-            if ln.strip() == "---":
+            if s == "---":
                 continue
             cur_lines.append(ln)
     if cur_head is not None:
-        chunks.append((cur_head, cur_lines))
+        (chunks if cur_is_q else intro_sections).append((cur_head, cur_lines))
+
+    intro_html_parts: list[str] = []
+    for ihead, ilines in intro_sections:
+        intro_html_parts.append(
+            f'<section class="question ak-rich"><div class="q-head"><span class="q-num">{html.escape(ihead)}</span></div>'
+        )
+        sub_title = ""
+        sub_lines: list[str] = []
+        sub_blocks: list[tuple[str, list[str]]] = []
+        for ln in ilines:
+            if ln.strip().startswith("### "):
+                if sub_title or any(x.strip() for x in sub_lines):
+                    sub_blocks.append((sub_title, sub_lines))
+                sub_title = ln.strip()[4:].strip()
+                sub_lines = []
+            else:
+                sub_lines.append(ln)
+        if sub_title or any(x.strip() for x in sub_lines):
+            sub_blocks.append((sub_title, sub_lines))
+        for st, sl in sub_blocks:
+            if st:
+                intro_html_parts.append(f'<div class="sub-h">{html.escape(st)}</div>')
+            intro_html_parts.append(f'<div class="ak-sec">{_render_md_body(sl, md_dir, figs_dir)}</div>')
+        intro_html_parts.append("</section>")
+    if intro_html_parts:
+        intro_html_parts.append('<div style="break-after:page;"></div>')
 
     questions: list[dict] = []
     for head, q_lines in chunks:
@@ -367,6 +433,11 @@ def parse_markdown_spec(md_path: Path, figs_dir: Path | None) -> dict:
         for stitle, slines in sections:
             if "بررسی گزینه‌ها" in stitle or "بررسی گزینه" in stitle:
                 # Parse **گزینه ۱ — نادرست:** ...
+                corr_set = (
+                    set(correct_opt)
+                    if isinstance(correct_opt, list)
+                    else ({correct_opt} if isinstance(correct_opt, int) else set())
+                )
                 cur_rev: dict | None = None
                 for sl in slines:
                     s = sl.strip()
@@ -376,8 +447,13 @@ def parse_markdown_spec(md_path: Path, figs_dir: Path | None) -> dict:
                     if m_r:
                         ono = int(m_r.group(1).translate(EN_DIGITS))
                         status = m_r.group(2).strip()
-                        is_corr = ("درست" in status or "صحیح" in status) and ("نادرست" not in status and "غلط" not in status)
-                        cur_rev = {"option": ono, "correct": is_corr, "html": md_inline(m_r.group(3).strip())}
+                        if corr_set:
+                            is_corr = ono in corr_set
+                        else:
+                            is_corr = ("درست" in status or "صحیح" in status) and (
+                                "نادرست" not in status and "غلط" not in status
+                            )
+                        cur_rev = {"option": ono, "correct": is_corr, "status": status, "html": md_inline(m_r.group(3).strip())}
                         opt_reviews.append(cur_rev)
                     elif cur_rev is not None:
                         cur_rev["html"] += " " + md_inline(s)
@@ -386,7 +462,7 @@ def parse_markdown_spec(md_path: Path, figs_dir: Path | None) -> dict:
                     rev_html = []
                     for r in opt_reviews:
                         rcls = "opt-rev correct" if r["correct"] else "opt-rev"
-                        tag = f"گزینهٔ {fa(r['option'])} (صحیح):" if r["correct"] else f"گزینهٔ {fa(r['option'])}:"
+                        tag = f"گزینهٔ {fa(r['option'])} (پاسخ صحیح):" if r["correct"] else f"گزینهٔ {fa(r['option'])}:"
                         rev_html.append(
                             f'<div class="{rcls}"><span class="opt-rev-tag">{tag}</span>'
                             f'<div class="opt-body">{r["html"]}</div></div>'
@@ -427,6 +503,7 @@ def parse_markdown_spec(md_path: Path, figs_dir: Path | None) -> dict:
         "cohort": cohort,
         "year": year,
         "isRichMarkdown": True,
+        "introHtml": "".join(intro_html_parts),
         "questions": questions,
     }
 
@@ -805,11 +882,12 @@ def build_html(spec: dict, figs_dir: Path, mode: str) -> str:
         f".front{{background-image:url({data_uri(front_cover, 'image/png')});}}"
         f".back{{background-image:url({data_uri(back_cover, 'image/png')});}}"
     )
+    intro_html = spec.get("introHtml") or ""
     return (
         '<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8">'
         f"<title>کندرلب | {html.escape(pdf_title)}</title>"
         f"<style>{fonts_css}\n{css}\n{cover_css}</style>"
-        f'</head><body>{front_html}<div class="exam-body">{"".join(q_blocks)}</div>{back_html}</body></html>'
+        f'</head><body>{front_html}<div class="exam-body">{intro_html}{"".join(q_blocks)}</div>{back_html}</body></html>'
     )
 
 
