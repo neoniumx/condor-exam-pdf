@@ -241,7 +241,9 @@ def _render_md_body(lines: list[str], md_dir: Path, figs_dir: Path | None) -> st
             + "".join("<tr>" + "".join(f"<td>{md_inline(c)}</td>" for c in r) + "</tr>" for r in body_rows)
             + "</tbody>"
         )
-        out.append(f'<div class="table-block"><table class="q-table">{thead}{tbody}</table></div>')
+        tbl_cls = "q-table compact-table" if len(body_rows) >= 14 else "q-table"
+        wrap_cls = "table-block allow-split" if len(body_rows) >= 18 else "table-block"
+        out.append(f'<div class="{wrap_cls}"><table class="{tbl_cls}">{thead}{tbody}</table></div>')
 
     for raw in lines:
         s = raw.strip()
