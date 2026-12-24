@@ -325,9 +325,25 @@ def _render_md_body(lines: list[str], md_dir: Path, figs_dir: Path | None) -> st
     return "".join(out)
 
 
+def _strip_internal_notes(text: str) -> str:
+    """Strip HTML comments (e.g. <!-- REVIEW: ... -->) and internal editorial/audit notes."""
+    # 1. Remove all HTML comments (single-line or multi-line)
+    text = re.sub(r"<!--[\s\S]*?-->", "", text)
+    # 2. Remove internal editorial/audit lines (REVIEW callouts, local file paths, revise tags)
+    cleaned: list[str] = []
+    for ln in text.splitlines():
+        s = ln.strip()
+        if re.match(r"^>\s*(?:\*\*)?یادداشت\s+(?:نهایی‌سازی|ممیزی\s+علمی|علمی\s+صادقانه)", s):
+            continue
+        if re.search(r"`REVIEW`|output/issues\.md|shared/Condorlab-|\.md\b|`revise-\d+`", s, re.IGNORECASE):
+            continue
+        cleaned.append(ln)
+    return "\n".join(cleaned)
+
+
 def parse_markdown_spec(md_path: Path, figs_dir: Path | None) -> dict:
     """Parse a Condorlab Markdown descriptive answer key into a structured spec."""
-    text = md_path.read_text(encoding="utf-8")
+    text = _strip_internal_notes(md_path.read_text(encoding="utf-8"))
     md_dir = md_path.parent
     lines = text.splitlines()
 
