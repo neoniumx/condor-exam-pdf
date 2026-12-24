@@ -9,11 +9,16 @@ Use this skill to render Persian Biology Olympiad (IrBO) or Condorlab mock **des
 
 ## Quick Start
 
-1. Prepare a UTF-8 JSON spec (see schema below and `examples/answer_key_sample.json`).
-2. Render with `uv run` (PEP-723 script auto-installs `pymupdf`; requires `chromium` or `google-chrome` on PATH or macOS `/Applications/Google Chrome.app`):
+Accepts **either** rich Markdown answer keys (`solutions.md` + `figures/` with LaTeX `$...$` / `$$...$$` math, PNG/SVG diagrams, `### بررسی گزینه‌ها`, `### نتیجه‌گیری`, `### از مقاله`, and Campbell/tip footers) **or** structured JSON (`exam` / `answer_key`).
+
+Render with `uv run` (PEP-723 script auto-installs `pymupdf` and `latex2mathml`; requires `chromium` or `google-chrome` on PATH or macOS `/Applications/Google Chrome.app`):
 
 ```bash
-# Descriptive answer key (پاسخنامهٔ تشریحی)
+# Direct Markdown descriptive answer key (پاسخنامهٔ تشریحی از مارک‌داون)
+uv run scripts/render_exam.py solutions.md /tmp/answer-key.pdf \
+  --proofs /tmp/proofs
+
+# Structured JSON descriptive answer key (پاسخنامهٔ تشریحی از JSON)
 uv run scripts/render_exam.py examples/answer_key_sample.json /tmp/answer-key.pdf \
   --mode answer_key \
   --figs-dir /path/to/figs \

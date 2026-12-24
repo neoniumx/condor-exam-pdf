@@ -1,24 +1,24 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["pymupdf>=1.24"]
+# dependencies = ["pymupdf>=1.24", "latex2mathml>=3.77"]
 # ///
 """
 Condorlab Official Exam & Descriptive Answer Key PDF Renderer.
 
-Renders a verified JSON spec + optional figures directory into a publication-grade
-RTL Persian A4 PDF using Condorlab's Vazirmatn/Estedad typography, frameless figures,
-editorial tables, full-bleed pixel-art covers, vector running headers, and automatic
-booklet facing-spread pagination ((2,3), (4,5), ... — never splitting across page turns).
+Accepts either:
+  - Structured UTF-8 JSON (`exam` or `answer_key` mode), OR
+  - Rich Markdown answer keys (`solutions.md` + `figures/` directory, with LaTeX math,
+    inline PNG/SVG figures, `### بررسی گزینه‌ها`, `### نتیجه‌گیری`, `### از مقاله`,
+    and Campbell/tip footers).
 
-Supports two modes (set `"mode": "answer_key"` in JSON or pass `--mode answer_key`):
-  - `exam`: Question booklet (دفترچهٔ آزمون)
-  - `answer_key`: Descriptive answer key (پاسخنامهٔ تشریحی) with answer badges,
-    structured solution boxes (text/figures/tables), per-option analysis, and key tips.
+Renders a publication-grade RTL Persian A4 PDF using Condorlab's Vazirmatn/Estedad
+typography, frameless figures, editorial tables, full-bleed pixel-art covers, vector
+running headers, and automatic booklet facing-spread pagination.
 
 Usage:
-  uv run scripts/render_exam.py input.json output.pdf
-  uv run scripts/render_exam.py input.json output.pdf --mode answer_key --figs-dir ./figs --proofs ./proofs
+  uv run scripts/render_exam.py solutions.md output.pdf --proofs ./proofs
+  uv run scripts/render_exam.py exam.json output.pdf --mode exam --figs-dir ./figs
 """
 from __future__ import annotations
 
@@ -32,6 +32,7 @@ import shutil
 import subprocess
 import tempfile
 
+import latex2mathml.converter
 import pymupdf as fitz
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
@@ -40,7 +41,8 @@ FONTS_DIR = ASSETS_DIR / "fonts"
 CSS_PATH = ASSETS_DIR / "exam.css"
 
 FA_TRANS = str.maketrans("0123456789.", "۰۱۲۳۴۵۶۷۸۹٫")
-SAFE_TAG_RE = re.compile(r"</?(?:i|b|strong|em|sub|sup|br|u)\s*/?>", re.IGNORECASE)
+EN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+SAFE_TAG_RE = re.compile(r"</?(?:i|b|strong|em|sub|sup|br|u|code)\s*/?>", re.IGNORECASE)
 
 ORDINAL_ONES = {
     1: "یکمین",
@@ -93,6 +95,11 @@ def fa(x: object) -> str:
     return str(x).translate(FA_TRANS)
 
 
+def en_int(s: str, default: int = 0) -> int:
+    m = re.search(r"\d+", s.translate(EN_DIGITS))
+    return int(m.group(0)) if m else default
+
+
 def data_uri(path: Path, mime: str) -> str:
     return f"data:{mime};base64," + base64.b64encode(path.read_bytes()).decode("ascii")
 
@@ -109,7 +116,7 @@ def img_mime(path: Path) -> str:
 
 
 def safe_inline(text: str) -> str:
-    """Escape HTML while preserving harmless inline formatting tags (<i>, <b>, <sub>, <sup>, <br>)."""
+    """Escape HTML while preserving harmless inline formatting tags."""
     parts: list[str] = []
     pos = 0
     for m in SAFE_TAG_RE.finditer(text):
@@ -118,6 +125,310 @@ def safe_inline(text: str) -> str:
         pos = m.end()
     parts.append(html.escape(text[pos:], quote=True))
     return "".join(parts)
+
+
+def tex_to_mathml(expr: str, display: bool = False) -> str:
+    try:
+        mml = latex2mathml.converter.convert(expr.strip(), display="block" if display else "inline")
+        return mml
+    except Exception:
+        return f"<code>{html.escape(expr.strip())}</code>"
+
+
+def md_inline(text: str) -> str:
+    """Convert inline Markdown (math $...$, code `...`, links [t](u), **bold**, *italic*) to safe HTML."""
+    tokens: list[str] = []
+
+    def stash(html_frag: str) -> str:
+        idx = len(tokens)
+        tokens.append(html_frag)
+        return f"\x00TOK{idx}\x00"
+
+    # 1. Inline code `...`
+    text = re.sub(r"`([^`]+)`", lambda m: stash(f"<code>{html.escape(m.group(1))}</code>"), text)
+    # 2. Inline math $...$ (not $$)
+    text = re.sub(
+        r"(?<!\$)\$(?!\$)([^\n$]+?)(?<!\$)\$(?!\$)",
+        lambda m: stash(f'<span class="math-inline" dir="ltr">{tex_to_mathml(m.group(1), display=False)}</span>'),
+        text,
+    )
+    # 3. Markdown links [label](url)
+    text = re.sub(
+        r"\[([^\]]+)\]\((https?://[^)]+)\)",
+        lambda m: stash(f'<a href="{html.escape(m.group(2), quote=True)}">{html.escape(m.group(1))}</a>'),
+        text,
+    )
+    # 4. Escape remaining raw HTML except safe tags
+    text = safe_inline(text)
+    # 5. Bold **...** and italic *...*
+    text = re.sub(r"\*\*([^*]+?)\*\*", r"<strong>\1</strong>", text)
+    text = re.sub(r"(?<!\*)\*([^*]+?)\*(?!\*)", r"<em>\1</em>", text)
+
+    # Restore stashed tokens
+    for i, frag in enumerate(tokens):
+        text = text.replace(f"\x00TOK{i}\x00", frag)
+    return text
+
+
+def _detect_cohort_from_title(title: str) -> int:
+    for n in range(49, 0, -1):
+        if persian_ordinal(n) in title:
+            return n
+    m = re.search(r"دوره[‌ٔ]?\s*(\d+)", title.translate(EN_DIGITS))
+    if m:
+        return int(m.group(1))
+    return 29
+
+
+def _resolve_md_figure(rel: str, md_dir: Path, figs_dir: Path | None) -> Path | None:
+    p = Path(rel)
+    if p.is_absolute() and p.exists():
+        return p
+    cand = md_dir / rel
+    if cand.exists():
+        return cand
+    if figs_dir:
+        cand2 = figs_dir / p.name
+        if cand2.exists():
+            return cand2
+        cand3 = figs_dir / rel
+        if cand3.exists():
+            return cand3
+    return None
+
+
+def _render_md_body(lines: list[str], md_dir: Path, figs_dir: Path | None) -> str:
+    """Render Markdown paragraphs, $$ math blocks, images, and bullet lists to HTML."""
+    out: list[str] = []
+    para_buf: list[str] = []
+    list_buf: list[str] = []
+    math_buf: list[str] | None = None
+
+    def flush_para() -> None:
+        if para_buf:
+            joined = " ".join(s.strip() for s in para_buf if s.strip())
+            if joined:
+                out.append(f'<p class="ak-p">{md_inline(joined)}</p>')
+            para_buf.clear()
+
+    def flush_list() -> None:
+        if list_buf:
+            items = "".join(f"<li>{it}</li>" for it in list_buf)
+            out.append(f'<ul class="ak-list">{items}</ul>')
+            list_buf.clear()
+
+    for raw in lines:
+        s = raw.strip()
+        if math_buf is not None:
+            if s.endswith("$$"):
+                tail = s[:-2].strip()
+                if tail:
+                    math_buf.append(tail)
+                expr = "\n".join(math_buf)
+                out.append(f'<div class="math-block" dir="ltr">{tex_to_mathml(expr, display=True)}</div>')
+                math_buf = None
+            else:
+                math_buf.append(s)
+            continue
+
+        if not s:
+            flush_para()
+            flush_list()
+            continue
+
+        # Single-line display math $$...$$
+        if s.startswith("$$") and s.endswith("$$") and len(s) > 4:
+            flush_para()
+            expr = s[2:-2].strip()
+            if list_buf:
+                list_buf[-1] += f'<div class="math-block" dir="ltr">{tex_to_mathml(expr, display=True)}</div>'
+            else:
+                out.append(f'<div class="math-block" dir="ltr">{tex_to_mathml(expr, display=True)}</div>')
+            continue
+
+        if s.startswith("$$"):
+            flush_para()
+            flush_list()
+            math_buf = [s[2:].strip()] if s[2:].strip() else []
+            continue
+
+        # Image ![caption](path)
+        m_img = re.match(r"^!\[([^\]]*)\]\(([^)]+)\)\s*$", s)
+        if m_img:
+            flush_para()
+            flush_list()
+            cap, rel = m_img.group(1).strip(), m_img.group(2).strip()
+            fp = _resolve_md_figure(rel, md_dir, figs_dir)
+            if fp:
+                cap_html = f'<div class="fig-caps"><div class="fig-cap">{md_inline(cap)}</div></div>' if cap else ""
+                out.append(
+                    f'<div class="fig-block"><div class="q-figs"><figure class="q-fig">'
+                    f'<img src="{data_uri(fp, img_mime(fp))}" alt=""></figure></div>{cap_html}</div>'
+                )
+            continue
+
+        # Bullet item (* or -)
+        m_li = re.match(r"^[*-]\s+(.*)$", s)
+        if m_li:
+            flush_para()
+            list_buf.append(md_inline(m_li.group(1).strip()))
+            continue
+
+        # Indented continuation of a list item (e.g., display math inside bullet)
+        if list_buf and raw.startswith(("  ", "\t")):
+            list_buf[-1] += " " + md_inline(s)
+            continue
+
+        flush_list()
+        para_buf.append(s)
+
+    flush_para()
+    flush_list()
+    return "".join(out)
+
+
+def parse_markdown_spec(md_path: Path, figs_dir: Path | None) -> dict:
+    """Parse a Condorlab Markdown descriptive answer key into a structured spec."""
+    text = md_path.read_text(encoding="utf-8")
+    md_dir = md_path.parent
+    lines = text.splitlines()
+
+    doc_title = ""
+    for ln in lines:
+        if ln.startswith("# "):
+            doc_title = ln[2:].strip()
+            break
+
+    stage = 2 if ("مرحلهٔ دوم" in doc_title or "مرحله دوم" in doc_title or "مرحله ۲" in doc_title or "مرحله 2" in doc_title) else 1
+    cohort = _detect_cohort_from_title(doc_title)
+    m_yr = re.search(r"(13\d\d|14\d\d)", doc_title.translate(EN_DIGITS))
+    year = int(m_yr.group(1)) if m_yr else ((1375 + cohort) if stage == 1 else (1376 + cohort))
+
+    # Split into per-question chunks on `## پرسش ...` or `## سوال ...`
+    chunks: list[tuple[str, list[str]]] = []
+    cur_head: str | None = None
+    cur_lines: list[str] = []
+    for ln in lines:
+        if re.match(r"^##\s+(?:پرسش|سوال|سؤال)\b", ln.strip()):
+            if cur_head is not None:
+                chunks.append((cur_head, cur_lines))
+            cur_head = ln.strip()[2:].strip()
+            cur_lines = []
+        elif cur_head is not None:
+            if ln.strip() == "---":
+                continue
+            cur_lines.append(ln)
+    if cur_head is not None:
+        chunks.append((cur_head, cur_lines))
+
+    questions: list[dict] = []
+    for head, q_lines in chunks:
+        # e.g. "پرسش ۱ — گزینه ۳" or "پرسش ۱: عنوان — گزینه ۳"
+        q_num = en_int(head, len(questions) + 1)
+        correct_opt: object = None
+        dropped = "حذف" in head
+        m_opt = re.search(r"گزینه[‌ٔ]?\s*([\d۰-۹]+(?:\s*و\s*[\d۰-۹]+)*)", head)
+        if m_opt:
+            nums = [int(x) for x in re.findall(r"\d+", m_opt.group(1).translate(EN_DIGITS))]
+            correct_opt = nums[0] if len(nums) == 1 else nums
+
+        # Extract footer line (`**فصل کمپبل:** ... · **نکته آموزشی:** ...`)
+        campbell = ""
+        tip = ""
+        body_lines: list[str] = []
+        for ln in q_lines:
+            if "**فصل کمپبل:**" in ln or "**نکته آموزشی:**" in ln:
+                parts = re.split(r"\s*·\s*", ln.strip())
+                for pt in parts:
+                    if "**فصل کمپبل:**" in pt:
+                        campbell = re.sub(r"\*\*فصل کمپبل:\*\*\s*", "", pt).strip()
+                    elif "**نکته آموزشی:**" in pt:
+                        tip = re.sub(r"\*\*نکته آموزشی:\*\*\s*", "", pt).strip()
+            else:
+                body_lines.append(ln)
+
+        # Split body into `### Subsection` blocks
+        sections: list[tuple[str, list[str]]] = []
+        sec_title = ""
+        sec_lines: list[str] = []
+        for ln in body_lines:
+            if ln.strip().startswith("### "):
+                if sec_title or any(x.strip() for x in sec_lines):
+                    sections.append((sec_title, sec_lines))
+                sec_title = ln.strip()[4:].strip()
+                sec_lines = []
+            else:
+                sec_lines.append(ln)
+        if sec_title or any(x.strip() for x in sec_lines):
+            sections.append((sec_title, sec_lines))
+
+        rich_html_parts: list[str] = []
+        opt_reviews: list[dict] = []
+        for stitle, slines in sections:
+            if "بررسی گزینه‌ها" in stitle or "بررسی گزینه" in stitle:
+                # Parse **گزینه ۱ — نادرست:** ...
+                cur_rev: dict | None = None
+                for sl in slines:
+                    s = sl.strip()
+                    if not s:
+                        continue
+                    m_r = re.match(r"^\*\*گزینه\s*([\d۰-۹]+)\s*[—–-]\s*([^*:]+?):\*\*\s*(.*)$", s)
+                    if m_r:
+                        ono = int(m_r.group(1).translate(EN_DIGITS))
+                        status = m_r.group(2).strip()
+                        is_corr = ("درست" in status or "صحیح" in status) and ("نادرست" not in status and "غلط" not in status)
+                        cur_rev = {"option": ono, "correct": is_corr, "html": md_inline(m_r.group(3).strip())}
+                        opt_reviews.append(cur_rev)
+                    elif cur_rev is not None:
+                        cur_rev["html"] += " " + md_inline(s)
+                if opt_reviews:
+                    rich_html_parts.append(f'<div class="sub-h">{html.escape(stitle)}</div>')
+                    rev_html = []
+                    for r in opt_reviews:
+                        rcls = "opt-rev correct" if r["correct"] else "opt-rev"
+                        tag = f"گزینهٔ {fa(r['option'])} (صحیح):" if r["correct"] else f"گزینهٔ {fa(r['option'])}:"
+                        rev_html.append(
+                            f'<div class="{rcls}"><span class="opt-rev-tag">{tag}</span>'
+                            f'<div class="opt-body">{r["html"]}</div></div>'
+                        )
+                    rich_html_parts.append(f'<div class="opt-reviews">{"".join(rev_html)}</div>')
+            elif "نتیجه‌گیری" in stitle:
+                inner = _render_md_body(slines, md_dir, figs_dir)
+                rich_html_parts.append(
+                    f'<div class="conclusion-box"><span class="box-lbl">نتیجه‌گیری:</span>{inner}</div>'
+                )
+            elif "از مقاله" in stitle:
+                inner = _render_md_body(slines, md_dir, figs_dir)
+                rich_html_parts.append(
+                    f'<div class="paper-box"><span class="box-lbl">از مقالهٔ منبع</span>{inner}</div>'
+                )
+            else:
+                if stitle:
+                    rich_html_parts.append(f'<div class="sub-h">{html.escape(stitle)}</div>')
+                rich_html_parts.append(f'<div class="ak-sec">{_render_md_body(slines, md_dir, figs_dir)}</div>')
+
+        if campbell:
+            rich_html_parts.append(f'<div class="campbell-row"><strong>فصل کمپبل:</strong> {md_inline(campbell)}</div>')
+        if tip:
+            rich_html_parts.append(f'<div class="tip-box"><strong>نکتهٔ آموزشی:</strong> {md_inline(tip)}</div>')
+
+        questions.append(
+            {
+                "number": q_num,
+                "correctOption": correct_opt,
+                "dropped": dropped,
+                "richAnswerHtml": "".join(rich_html_parts),
+            }
+        )
+
+    return {
+        "mode": "answer_key",
+        "stage": stage,
+        "cohort": cohort,
+        "year": year,
+        "isRichMarkdown": True,
+        "questions": questions,
+    }
 
 
 def render_blocks(blocks: list[dict], figs_dir: Path, text_cls: str = "q-stem") -> str:
@@ -187,7 +498,6 @@ def render_blocks(blocks: list[dict], figs_dir: Path, text_cls: str = "q-stem") 
 
 
 def _format_answer_pill(q: dict) -> tuple[str, bool]:
-    """Return (label_html, is_dropped) for a question's answer key badge."""
     if q.get("dropped"):
         return "سوال حذف‌شده", True
     ans = q.get("correctOption")
@@ -210,7 +520,9 @@ def _format_answer_pill(q: dict) -> tuple[str, bool]:
 
 
 def render_answer_section(q: dict, figs_dir: Path) -> str:
-    """Render answer pill, metadata, descriptive solution box, per-option reviews, and key tip."""
+    if q.get("richAnswerHtml"):
+        return q["richAnswerHtml"]
+
     parts: list[str] = []
     pill_txt, is_dropped = _format_answer_pill(q)
 
@@ -276,7 +588,6 @@ def render_answer_section(q: dict, figs_dir: Path) -> str:
 
 
 def resolve_context(spec: dict, mode: str) -> tuple[str, str, str, str, str]:
-    """Return (cover_title, cover_subtitle, badge_text, running_header, pdf_title)."""
     stage = int(spec.get("stage", 1))
     cohort = int(spec.get("cohort", 1))
     year_sh = spec.get("year") or ((1375 + cohort) if stage == 1 else (1376 + cohort))
@@ -349,6 +660,7 @@ def build_html(spec: dict, figs_dir: Path, mode: str) -> str:
         figs = q.get("figures") or []
         table = q.get("table")
         opts = q.get("options") or []
+        is_rich_ak = bool(q.get("richAnswerHtml"))
 
         parts: list[str] = []
         if shared_blocks:
@@ -358,15 +670,25 @@ def build_html(spec: dict, figs_dir: Path, mode: str) -> str:
 
         has_blocks = bool(blocks)
         q_cls = ""
-        if q.get("allowSplit"):
+        if is_rich_ak:
+            q_cls += " ak-rich"
+        elif q.get("allowSplit"):
             q_cls += " allow-split"
         if q.get("pageBreakBefore"):
             q_cls += " break-before"
+
         q_title = (q.get("title") or "").strip()
         q_title_html = f'<span class="q-title">{safe_inline(q_title)}</span>' if q_title else ""
+        inline_pill = ""
+        if is_rich_ak:
+            ptxt, is_drp = _format_answer_pill(q)
+            if ptxt:
+                pcls = "ans-pill dropped" if is_drp else "ans-pill"
+                inline_pill = f'<span class="{pcls}">{safe_inline(ptxt)}</span>'
+
         parts.append(f'<article class="question{q_cls}">')
         parts.append(
-            f'<div class="q-head"><span class="q-num">پرسش {fa(num)}</span>{q_title_html}'
+            f'<div class="q-head"><span class="q-num">پرسش {fa(num)}</span>{inline_pill}{q_title_html}'
             f'<span dir="ltr" style="font-family:monospace;font-size:2pt;color:#FFFFFF;user-select:none;">[Q{num}]</span></div>'
         )
 
@@ -466,7 +788,9 @@ def build_html(spec: dict, figs_dir: Path, mode: str) -> str:
                 )
             parts.append(f'<div class="{opt_cls}">{"".join(opt_items)}</div>')
 
-        if is_ak or any(k in q for k in ("correctOption", "answer", "solution", "solutionBlocks", "optionReviews", "tip", "dropped")):
+        if is_ak or any(
+            k in q for k in ("correctOption", "answer", "solution", "solutionBlocks", "optionReviews", "tip", "dropped", "richAnswerHtml")
+        ):
             parts.append(render_answer_section(q, figs_dir))
 
         parts.append("</article>")
@@ -490,7 +814,6 @@ def build_html(spec: dict, figs_dir: Path, mode: str) -> str:
 
 
 def stamp_chrome_pdf(spec: dict, mode: str, n_interior: int, chrome_pdf: Path, browser: str) -> None:
-    """Render a transparent vector header+footer overlay PDF with exact Condorlab RTL lockup."""
     _, _, _, context, _ = resolve_context(spec, mode)
     bird_uri = data_uri(ASSETS_DIR / "mark.svg", "image/svg+xml")
 
@@ -568,13 +891,6 @@ def _print_html(browser: str, html_doc: str, out_pdf: Path, td: Path, tag: str =
 
 
 def _auto_spread_optimize(spec: dict, raw_pdf: Path) -> bool:
-    """
-    Universal booklet facing-spread pagination optimizer:
-      - Cover is PDF page 1 -> physical facing spreads are (2,3), (4,5), ..., (2k, 2k+1).
-      - Sparse EVEN PDF page (<70% fill) -> allow next question to flow cleanly across EVEN -> ODD.
-      - Sparse ODD PDF page (<64% fill) -> gently tighten figure heights on current/next question.
-      - Never allow an `allowSplit` question to start on an ODD page and spill to EVEN (page turn).
-    """
     doc = fitz.open(raw_pdf)
     n_total = len(doc)
     by_num = {int(q["number"]): q for q in spec["questions"]}
@@ -662,8 +978,8 @@ def find_browser() -> str:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Condorlab Exam & Answer Key PDF Renderer")
-    ap.add_argument("input_json", type=Path, help="Input JSON spec")
+    ap = argparse.ArgumentParser(description="Condorlab Exam & Answer Key PDF Renderer (JSON or Markdown)")
+    ap.add_argument("input_path", type=Path, help="Input JSON or Markdown (.md) file")
     ap.add_argument("output_pdf", type=Path, help="Output PDF path")
     ap.add_argument("--mode", choices=["exam", "answer_key"], default=None, help="Override spec mode")
     ap.add_argument("--figs-dir", type=Path, default=None, help="Directory containing figure images")
@@ -671,9 +987,14 @@ def main() -> int:
     ap.add_argument("--no-auto-spread", action="store_true", help="Disable facing-spread pagination pass")
     args = ap.parse_args()
 
-    spec = json.loads(args.input_json.read_text(encoding="utf-8"))
+    if args.input_path.suffix.lower() in (".md", ".markdown"):
+        figs_dir = args.figs_dir or (args.input_path.parent / "figures")
+        spec = parse_markdown_spec(args.input_path, figs_dir)
+    else:
+        spec = json.loads(args.input_path.read_text(encoding="utf-8"))
+        figs_dir = args.figs_dir or (args.input_path.parent / "figs")
+
     mode = args.mode or spec.get("mode") or "exam"
-    figs_dir = args.figs_dir or (args.input_json.parent / "figs")
     browser = find_browser()
 
     with tempfile.TemporaryDirectory(prefix="condor-exam-") as tmp:
@@ -682,7 +1003,7 @@ def main() -> int:
         chrome_pdf = td / "chrome.pdf"
 
         _print_html(browser, build_html(spec, figs_dir, mode), raw_pdf, td, tag="pass1")
-        if not args.no_auto_spread:
+        if not args.no_auto_spread and not spec.get("isRichMarkdown"):
             for pass_idx in range(10):
                 if _auto_spread_optimize(spec, raw_pdf):
                     _print_html(browser, build_html(spec, figs_dir, mode), raw_pdf, td, tag=f"pass{pass_idx + 2}")
